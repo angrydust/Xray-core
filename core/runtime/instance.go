@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/xtls/xray-core/app/bandwidth"
 	dnstypes "github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/app/log"
 	"github.com/xtls/xray-core/app/observatory"
@@ -37,6 +38,7 @@ type Instance struct {
 	Router      *router.Router
 	Policy      *policy.Instance
 	Stats       *stats.Instance
+	Bandwidth   *bandwidth.Instance
 	DNS         dnstypes.Client
 	FakeDNS     dnstypes.FakeDNSEngine
 	Observatory observatory.Observatory

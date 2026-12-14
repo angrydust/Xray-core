@@ -2,7 +2,9 @@ package core
 
 import (
 	"context"
+	"sync"
 
+	"github.com/xtls/xray-core/app/bandwidth"
 	"github.com/xtls/xray-core/app/commander"
 	"github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/app/dns"
@@ -18,6 +20,7 @@ import (
 	"github.com/xtls/xray-core/app/proxyman/inbound"
 	"github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/app/router"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/app/version"
 	"github.com/xtls/xray-core/common"
@@ -41,6 +44,29 @@ type Server interface {
 
 // Instance is the running Xray server assembled by this package.
 type Instance = xruntime.Instance
+
+var (
+	dispatcherWrapperMu sync.RWMutex
+	dispatcherWrapper   func(routing.Dispatcher) routing.Dispatcher
+)
+
+// SetDispatcherWrapper installs an optional hook to wrap each new Instance's
+// DefaultDispatcher before it is wired into DNS, routing, and inbound proxies.
+func SetDispatcherWrapper(fn func(routing.Dispatcher) routing.Dispatcher) {
+	dispatcherWrapperMu.Lock()
+	dispatcherWrapper = fn
+	dispatcherWrapperMu.Unlock()
+}
+
+func wrapDispatcher(d routing.Dispatcher) routing.Dispatcher {
+	dispatcherWrapperMu.RLock()
+	fn := dispatcherWrapper
+	dispatcherWrapperMu.RUnlock()
+	if fn != nil {
+		return fn(d)
+	}
+	return d
+}
 
 func AddInboundHandler(server *Instance, config *InboundHandlerConfig) error {
 	if server.Dispatcher == nil {
@@ -196,7 +222,8 @@ func initInstanceWithConfig(s *Instance, apps appConfig, config *Config) error {
 			return err
 		}
 	}
-	s.AddComponents(s.Policy, s.Stats)
+	s.Bandwidth = bandwidth.New()
+	s.AddComponents(s.Policy, s.Stats, s.Bandwidth)
 
 	switch {
 	case apps.fakeDNS != nil:
@@ -226,7 +253,7 @@ func initInstanceWithConfig(s *Instance, apps appConfig, config *Config) error {
 	var dispatch *dispatcher.DefaultDispatcher
 	if apps.dispatcher != nil {
 		dispatch = new(dispatcher.DefaultDispatcher)
-		s.Dispatcher = dispatch
+		s.Dispatcher = wrapDispatcher(dispatch)
 	}
 	if dispatch == nil && (apps.router != nil || apps.observer != nil || apps.burst != nil) {
 		return errors.New("routing and observatory configuration require a dispatcher")
@@ -266,7 +293,7 @@ func initInstanceWithConfig(s *Instance, apps appConfig, config *Config) error {
 		}
 	}
 	if dispatch != nil {
-		dispatch.Init(s.Outbound, s.Router, s.Policy, s.Stats, s.FakeDNS)
+		dispatch.Init(s.Outbound, s.Router, s.Policy, s.Stats, s.Bandwidth, s.FakeDNS)
 		s.AddComponents(dispatch)
 	}
 
