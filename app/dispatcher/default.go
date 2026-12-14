@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xtls/xray-core/app/bandwidth"
 	"github.com/xtls/xray-core/app/dns/types"
 	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/app/policy"
@@ -96,19 +97,21 @@ func (r *cachedReader) Interrupt() {
 
 // DefaultDispatcher is a default implementation of Dispatcher.
 type DefaultDispatcher struct {
-	ohm    outbound.Manager
-	router *router.Router
-	policy *policy.Instance
-	stats  *stats.Instance
-	fdns   dns.FakeDNSEngine
+	ohm       outbound.Manager
+	router    *router.Router
+	policy    *policy.Instance
+	stats     *stats.Instance
+	bandwidth *bandwidth.Instance
+	fdns      dns.FakeDNSEngine
 }
 
 // Init initializes DefaultDispatcher.
-func (d *DefaultDispatcher) Init(om outbound.Manager, router *router.Router, pm *policy.Instance, sm *stats.Instance, fakeDNS dns.FakeDNSEngine) {
+func (d *DefaultDispatcher) Init(om outbound.Manager, router *router.Router, pm *policy.Instance, sm *stats.Instance, bm *bandwidth.Instance, fakeDNS dns.FakeDNSEngine) {
 	d.ohm = om
 	d.router = router
 	d.policy = pm
 	d.stats = sm
+	d.bandwidth = bm
 	d.fdns = fakeDNS
 }
 
@@ -152,6 +155,7 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*buf.Link, *buf.Link) 
 				}
 			}
 		}
+		inboundLink.Writer = applyBandwidthLimit(ctx, inboundLink.Writer, d.bandwidth, user)
 		if p.Stats.UserDownlink {
 			name := "user>>>" + user.Email + ">>>traffic>>>downlink"
 			if c, _ := d.stats.GetOrRegisterCounter(name); c != nil {
@@ -161,6 +165,7 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*buf.Link, *buf.Link) 
 				}
 			}
 		}
+		outboundLink.Writer = applyBandwidthLimit(ctx, outboundLink.Writer, d.bandwidth, user)
 
 		if p.Stats.UserOnline {
 			trackOnlineIP(ctx, d.stats, user.Email, sessionInbound.Source.Address.String())
@@ -249,6 +254,17 @@ func (d *DefaultDispatcher) shouldOverride(ctx context.Context, result SniffResu
 	return false
 }
 
+func applyBandwidthLimit(ctx context.Context, writer buf.Writer, limiter bandwidth.Manager, user *protocol.MemoryUser) buf.Writer {
+	if limiter == nil || user == nil || user.Email == "" {
+		return writer
+	}
+	lim := limiter.GetUserLimiter(user.Email)
+	if lim == nil {
+		return writer
+	}
+	return &RateLimitWriter{Writer: writer, Limiter: lim, Context: ctx}
+}
+
 // Dispatch implements routing.Dispatcher.
 func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destination) (*buf.Link, error) {
 	if !destination.IsValid() {
@@ -325,6 +341,9 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 		ctx = session.ContextWithContent(ctx, content)
 	}
 	outbound = WrapLink(ctx, d.policy, d.stats, outbound)
+	if sessionInbound := session.InboundFromContext(ctx); sessionInbound != nil && sessionInbound.User != nil {
+		outbound.Writer = applyBandwidthLimit(ctx, outbound.Writer, d.bandwidth, sessionInbound.User)
+	}
 	sniffingRequest := content.SniffingRequest
 	if !sniffingRequest.Enabled {
 		d.routedDispatch(ctx, outbound, destination)

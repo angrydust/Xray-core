@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/xtls/xray-core/app/bandwidth"
 	"github.com/xtls/xray-core/app/commander"
 	"github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/app/dns"
@@ -53,30 +54,54 @@ type Instance struct {
 	inbound    *inbound.Manager
 	outbound   *outbound.Manager
 	dispatcher *dispatcher.DefaultDispatcher
+	dispatch   routing.Dispatcher
 	router     *router.Router
 	policy     *policy.Instance
 	stats      *stats.Instance
+	bandwidth  *bandwidth.Instance
 	dns        dnstypes.Client
 	fakeDNS    dnstypes.FakeDNSEngine
 	observer   observatory.Observatory
 	logger     *log.Instance
 }
 
+var (
+	dispatcherWrapperMu sync.RWMutex
+	dispatcherWrapper   func(routing.Dispatcher) routing.Dispatcher
+)
+
+// SetDispatcherWrapper installs an optional hook to wrap each new Instance's
+// DefaultDispatcher before it is wired into DNS, routing, and inbound proxies.
+func SetDispatcherWrapper(fn func(routing.Dispatcher) routing.Dispatcher) {
+	dispatcherWrapperMu.Lock()
+	dispatcherWrapper = fn
+	dispatcherWrapperMu.Unlock()
+}
+
+func wrapDispatcher(d routing.Dispatcher) routing.Dispatcher {
+	dispatcherWrapperMu.RLock()
+	fn := dispatcherWrapper
+	dispatcherWrapperMu.RUnlock()
+	if fn != nil {
+		return fn(d)
+	}
+	return d
+}
+
 func (s *Instance) IsRunning() bool { return s.running.Load() }
 
 func (s *Instance) DNS() dnstypes.Client               { return s.dns }
 func (s *Instance) Router() *router.Router             { return s.router }
+func (s *Instance) InboundManager() *inbound.Manager   { return s.inbound }
 func (s *Instance) OutboundManager() *outbound.Manager { return s.outbound }
+func (s *Instance) Stats() *stats.Instance             { return s.stats }
+func (s *Instance) Bandwidth() *bandwidth.Instance     { return s.bandwidth }
 func (s *Instance) Logger() *log.Instance              { return s.logger }
 
 func (s *Instance) proxyDependencies() proxy.Dependencies {
-	var dispatch routing.Dispatcher
-	if s.dispatcher != nil {
-		dispatch = s.dispatcher
-	}
 	return proxy.Dependencies{
 		Policy: s.policy, Stats: s.stats, DNS: s.dns, FakeDNS: s.fakeDNS,
-		Router: s.router, Dispatcher: dispatch, Outbound: s.outbound, Observatory: s.observer,
+		Router: s.router, Dispatcher: s.dispatch, Outbound: s.outbound, Observatory: s.observer,
 	}
 }
 
@@ -228,7 +253,8 @@ func (s *Instance) initInstanceWithConfig(apps appConfig, config *Config) error 
 			return err
 		}
 	}
-	s.components = append(s.components, s.policy, s.stats)
+	s.bandwidth = bandwidth.New()
+	s.components = append(s.components, s.policy, s.stats, s.bandwidth)
 
 	switch {
 	case apps.fakeDNS != nil:
@@ -258,7 +284,8 @@ func (s *Instance) initInstanceWithConfig(apps appConfig, config *Config) error 
 	var dispatch routing.Dispatcher
 	if apps.dispatcher != nil {
 		s.dispatcher = new(dispatcher.DefaultDispatcher)
-		dispatch = s.dispatcher
+		dispatch = wrapDispatcher(s.dispatcher)
+		s.dispatch = dispatch
 	}
 	if dispatch == nil && (apps.router != nil || apps.observer != nil || apps.burst != nil) {
 		return errors.New("routing and observatory configuration require a dispatcher")
@@ -298,7 +325,7 @@ func (s *Instance) initInstanceWithConfig(apps appConfig, config *Config) error 
 		}
 	}
 	if s.dispatcher != nil {
-		s.dispatcher.Init(s.outbound, s.router, s.policy, s.stats, s.fakeDNS)
+		s.dispatcher.Init(s.outbound, s.router, s.policy, s.stats, s.bandwidth, s.fakeDNS)
 		s.components = append(s.components, s.dispatcher)
 	}
 
